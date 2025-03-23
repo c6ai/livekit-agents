@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
+from scipy import signal
 
 from livekit import rtc
 from livekit.agents import utils
@@ -20,6 +22,10 @@ class _SpeakingRateDetectionOptions:
     "inference sample rate, if None, use the sample rate of the input frame"
     _silence_threshold: float = 0.005
     "silence threshold for silence detection on audio RMS"
+    _method: Literal[
+        "energy_weighted_zcr", "envelope_variation", "spectral_flux", "band_energy_ratio"
+    ] = "spectral_flux"
+    "method to use for speaking rate detection"
 
 
 @dataclass
@@ -33,7 +39,7 @@ class SpeakingRateDetector:
     def __init__(
         self,
         *,
-        window_size: float = 1.5,
+        window_size: float = 1.0,
         step_size: float = 0.1,
         sample_rate: int | None = None,
     ) -> None:
@@ -83,13 +89,13 @@ class SpeakingRateStream:
                     frame = utils.combine_frames(inference_frames)
                     frame_f32_data = np.divide(frame.data, np.iinfo(np.int16).max, dtype=np.float32)
 
-                    zcr = self._compute_speaking_rate(frame_f32_data, _inference_sample_rate)
+                    sr = self._compute_speaking_rate(frame_f32_data, _inference_sample_rate)
                     pub_timestamp += frame.duration
                     self._event_ch.send_nowait(
                         SpeakingRateEvent(
                             timestamp=pub_timestamp,
-                            speaking=zcr > 0,
-                            speaking_rate=zcr,
+                            speaking=sr > 0,
+                            speaking_rate=sr,
                         )
                     )
                 inference_frames = []
@@ -140,12 +146,12 @@ class SpeakingRateStream:
                 )
 
                 # run the inference
-                zcr = self._compute_speaking_rate(inference_f32_data, _inference_sample_rate)
+                sr = self._compute_speaking_rate(inference_f32_data, _inference_sample_rate)
                 self._event_ch.send_nowait(
                     SpeakingRateEvent(
                         timestamp=pub_timestamp,
-                        speaking=zcr > 0,
-                        speaking_rate=zcr,
+                        speaking=sr > 0,
+                        speaking_rate=sr,
                     )
                 )
 
@@ -164,47 +170,162 @@ class SpeakingRateStream:
 
     def _compute_speaking_rate(self, audio: np.ndarray, sample_rate: int) -> float:
         """
-        Compute the speaking rate of the audio using zero crossing rate, 0 if silent
+        Compute the speaking rate of the audio using the selected method
         """
         silence_threshold = self._opts._silence_threshold
-        overall_rms = np.sqrt(np.mean(audio**2))
 
+        audio_sq = audio**2
+        # check if the audio is silent
+        overall_rms = np.sqrt(np.mean(audio_sq))
         if overall_rms < silence_threshold:
             return 0.0
 
-        # quick check for clearly non-silent audio
-        if overall_rms > silence_threshold * 10:
-            return self._calculate_zcr([audio])
-
-        # for borderline cases, use chunk-based analysis
-        chunk_size = int(sample_rate * 0.02)  # 20ms chunks
-        total_chunks = 0
-        speech_chunks = []
-        for i in range(0, len(audio), chunk_size):
-            chunk = audio[i : min(i + chunk_size, len(audio))]
-            total_chunks += 1
-
-            if np.sqrt(np.mean(chunk**2)) >= silence_threshold:
-                speech_chunks.append(chunk)
-
-        # if too few speech chunks, consider it silent
-        if len(speech_chunks) < total_chunks * 0.25:
+        # or if the tail of the audio is silent
+        tail_audio_sq = audio_sq[int(len(audio_sq) * 0.7) :]
+        if len(tail_audio_sq) > 0 and np.sqrt(np.mean(tail_audio_sq)) < silence_threshold * 0.5:
             return 0.0
 
-        return self._calculate_zcr(speech_chunks)
+        # Select which method to use (can be changed for comparison)
+        method = self._opts._method
 
-    def _calculate_zcr(self, chunks: list[np.ndarray]) -> float:
-        # calculate ZCR for each chunk separately, then average
-        if not chunks:
+        if method == "energy_weighted_zcr":
+            return self._energy_weighted_zcr(audio, sample_rate)
+        elif method == "envelope_variation":
+            return self._envelope_variation(audio, sample_rate)
+        elif method == "spectral_flux":
+            return self._spectral_flux(audio, sample_rate)
+        elif method == "band_energy_ratio":
+            return self._band_energy_ratio(audio, sample_rate)
+        else:
+            # Default to energy_weighted_zcr
+            return self._energy_weighted_zcr(audio, sample_rate)
+
+    def _energy_weighted_zcr(self, audio: np.ndarray, sample_rate: int) -> float:
+        """
+        Calculate speaking rate using energy-weighted zero crossing rate
+        """
+        audio_sq = audio**2
+        frame_size = int(sample_rate * 0.02)
+        energies = []
+        zcrs = []
+
+        for i in range(0, len(audio) - frame_size, frame_size // 2):
+            frame = audio[i : i + frame_size]
+
+            # calculate the energy of the frame
+            energy = np.sum(audio_sq[i : i + frame_size])
+            energies.append(energy)
+
+            # calculate the zero crossing rate of the frame
+            zero_crossings = np.sum(np.abs(np.diff(np.sign(frame)))) / 2
+            zcr = zero_crossings / frame_size
+            zcrs.append(zcr)
+
+        total_energy = sum(energies)
+        if total_energy == 0:
             return 0.0
 
-        zcr_values = []
-        for chunk in chunks:
-            sign_changes = np.sum(np.abs(np.diff(np.sign(chunk))))
-            chunk_zcr = sign_changes / (2 * len(chunk))
-            zcr_values.append(chunk_zcr)
+        # energy-weighted average of ZCR
+        weighted_zcr = sum(z * (e / total_energy) for z, e in zip(zcrs, energies))
 
-        return np.mean(zcr_values)
+        return weighted_zcr
+
+    def _envelope_variation(self, audio: np.ndarray, sample_rate: int) -> float:
+        """
+        Calculate speaking rate based on the variation in the signal envelope.
+        More envelope variation typically indicates higher speaking rate.
+        """
+        # Extract the envelope using Hilbert transform
+        # Low-pass filter to get envelope (smoothed absolute values)
+        frame_length = int(sample_rate * 0.02)  # 20ms frames
+
+        # Get amplitude envelope (absolute of signal)
+        envelope = np.abs(audio)
+
+        # Smooth the envelope
+        window = np.ones(frame_length) / frame_length
+        smooth_envelope = np.convolve(envelope, window, mode="same")
+
+        # Calculate envelope variation - differentiate the envelope
+        envelope_diff = np.diff(smooth_envelope)
+
+        # Count significant peaks in the differentiated envelope
+        # These correspond to rapid envelope changes (syllable transitions)
+        threshold = np.std(envelope_diff) * 0.5
+        peaks, _ = signal.find_peaks(envelope_diff, height=threshold, distance=frame_length // 4)
+
+        # Calculate rate as peaks per second
+        duration = len(audio) / sample_rate
+        if duration == 0:
+            return 0.0
+
+        rate = len(peaks) / duration
+        return rate
+
+    def _spectral_flux(self, audio: np.ndarray, sample_rate: int) -> float:
+        """
+        Calculate speaking rate based on spectral flux.
+        Higher spectral flux correlates with more rapid speech articulation.
+        """
+        # Parameters
+        frame_length = int(sample_rate * 0.025)  # 25ms
+        hop_length = frame_length // 2  # 50% overlap
+
+        # Calculate STFT
+        _, _, Zxx = signal.stft(
+            audio, fs=sample_rate, nperseg=frame_length, noverlap=hop_length, boundary=None
+        )
+
+        # Calculate spectral flux (sum of spectral magnitude changes between frames)
+        spectral_magnitudes = np.abs(Zxx)
+        spectral_flux_values = []
+
+        for i in range(1, spectral_magnitudes.shape[1]):
+            # L1 norm of difference between consecutive spectral frames
+            flux = np.sum(np.abs(spectral_magnitudes[:, i] - spectral_magnitudes[:, i - 1]))
+            spectral_flux_values.append(flux)
+
+        if not spectral_flux_values:
+            return 0.0
+
+        # Get average spectral flux
+        avg_flux = np.mean(spectral_flux_values)
+        return avg_flux
+
+    def _band_energy_ratio(self, audio: np.ndarray, sample_rate: int) -> float:
+        """
+        Calculate speaking rate using the ratio of energy in different frequency bands.
+        Speech articulation rate affects the distribution of energy across bands.
+        """
+        # Parameters for frequency analysis
+        frame_length = int(sample_rate * 0.025)  # 25ms
+
+        # Define frequency bands of interest (Hz)
+        # 500-1500Hz typically has strong correlation with syllable rate
+        low_band = (500, 1500)
+
+        # Calculate spectrum
+        freqs, powers = signal.welch(
+            audio, fs=sample_rate, nperseg=frame_length, scaling="spectrum"
+        )
+
+        # Get indices for our frequency bands
+        low_indices = np.where((freqs >= low_band[0]) & (freqs <= low_band[1]))[0]
+
+        # Get energy in the low band (500-1500Hz)
+        if len(low_indices) == 0:
+            return 0.0
+
+        low_energy = np.sum(powers[low_indices])
+        total_energy = np.sum(powers)
+
+        if total_energy == 0:
+            return 0.0
+
+        # Ratio of low band energy to total energy
+        # Faster speech tends to have more energy in this band
+        energy_ratio = low_energy / total_energy
+        return energy_ratio
 
     def push_frame(self, frame: rtc.AudioFrame) -> None:
         """Push audio frame for syllable rate detection"""

@@ -30,7 +30,7 @@ class TextSyncOptions:
     language: str = ""
     speed: float = 1.0  # Multiplier of STANDARD_SPEECH_RATE
     new_sentence_delay: float = 0.4
-    silence_to_new_sentence_delay_factor: float = 0.8
+    silence_to_new_sentence_delay_factor: float = 0.6
     sentence_tokenizer: tokenize.SentenceTokenizer = tokenize.basic.SentenceTokenizer(
         retain_format=True
     )
@@ -349,7 +349,7 @@ class _TextAudioSynchronizer:
                     if hyphens_per_syllable is not None
                     else hyphens_per_second * speaking_duration
                 )
-                target_hyphens = round(target_hyphens)
+                target_hyphens = np.ceil(target_hyphens)
 
                 dt = target_hyphens - text_data.forwarded_hyphens
                 to_wait_hyphens = max(0.0, word_hyphens - dt)
