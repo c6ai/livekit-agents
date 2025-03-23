@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from dataclasses import dataclass
 
-import librosa
 import numpy as np
 
 from livekit import rtc
@@ -13,79 +11,60 @@ from livekit.agents.log import logger
 
 
 @dataclass
-class _SyllableOptions:
+class _SpeakingRateDetectionOptions:
     window_duration: float
     "window size in seconds"
-    hop_duration: float
-    "hop size in seconds"
+    step_size: float
+    "step size in seconds"
     sample_rate: int | None
     "inference sample rate, if None, use the sample rate of the input frame"
-    enabled: bool = True
-    "enable/disable the syllable detector, if disabled, only estimate speaking"
-    _hop_length: int = 256
-    "hop length for onset detection"
-    _delta: float = 0.3
-    "delta for onset detection"
-    _wait: int = 10
-    "wait for onset detection"
     _silence_threshold: float = 0.005
     "silence threshold for silence detection on audio RMS"
 
 
 @dataclass
-class SyllableEvent:
+class SpeakingRateEvent:
     timestamp: float
     speaking: bool
-    syllable_count: int
-    syllable_rate: float
+    speaking_rate: float
 
 
-class SyllableDetector:
+class SpeakingRateDetector:
     def __init__(
         self,
         *,
-        window_size: float = 1.0,
-        step_size: float = 0.2,
+        window_size: float = 1.5,
+        step_size: float = 0.1,
         sample_rate: int | None = None,
-        enabled: bool = True,
     ) -> None:
         super().__init__()
-        self._opts = _SyllableOptions(
+        self._opts = _SpeakingRateDetectionOptions(
             window_duration=window_size,
-            hop_duration=step_size,
+            step_size=step_size,
             sample_rate=sample_rate,
-            enabled=enabled,
         )
-        if self._opts.enabled:
-            # suppress numba debugging logs
-            logging.getLogger("numba").setLevel(logging.WARNING)
 
-            # warm up the librosa
-            warmup_sr = 16000
-            onset_env = librosa.onset.onset_strength(y=np.random.randn(warmup_sr), sr=warmup_sr)
-            librosa.onset.onset_detect(onset_envelope=onset_env, sr=warmup_sr)
-
-    def stream(self) -> SyllableStream:
-        return SyllableStream(self, self._opts)
+    def stream(self) -> SpeakingRateStream:
+        return SpeakingRateStream(self, self._opts)
 
 
-class SyllableStream:
+class SpeakingRateStream:
     class _FlushSentinel:
         pass
 
-    def __init__(self, detector: SyllableDetector, opts: _SyllableOptions) -> None:
+    def __init__(self, detector: SpeakingRateDetector, opts: _SpeakingRateDetectionOptions) -> None:
         self._detector = detector
         self._opts = opts
 
-        self._input_ch = utils.aio.Chan[rtc.AudioFrame | SyllableStream._FlushSentinel]()
-        self._event_ch = utils.aio.Chan[SyllableEvent]()
+        self._input_ch = utils.aio.Chan[rtc.AudioFrame | SpeakingRateStream._FlushSentinel]()
+        self._event_ch = utils.aio.Chan[SpeakingRateEvent]()
 
         self._task = asyncio.create_task(self._main_task())
         self._task.add_done_callback(lambda _: self._event_ch.close())
 
         self._input_sample_rate = 0
         self._window_size_samples = 0
-        self._hop_size_samples = 0
+        self._step_size_samples = 0
 
     @utils.log_exceptions(logger=logger)
     async def _main_task(self):
@@ -98,24 +77,19 @@ class SyllableStream:
 
         async for input_frame in self._input_ch:
             if not isinstance(input_frame, rtc.AudioFrame):
-                # estimate the syllable rate for the last frame
+                # estimate the speech rate for the last frame
                 available_samples = sum(frame.samples_per_channel for frame in inference_frames)
                 if available_samples > self._window_size_samples * 0.5:
                     frame = utils.combine_frames(inference_frames)
                     frame_f32_data = np.divide(frame.data, np.iinfo(np.int16).max, dtype=np.float32)
-                    speaking = not self._detect_silence(frame_f32_data)
-                    syllable_count = (
-                        self._compute_syllable_count(frame_f32_data, _inference_sample_rate)
-                        if speaking
-                        else 0
-                    )
+
+                    zcr = self._compute_speaking_rate(frame_f32_data, _inference_sample_rate)
                     pub_timestamp += frame.duration
                     self._event_ch.send_nowait(
-                        SyllableEvent(
+                        SpeakingRateEvent(
                             timestamp=pub_timestamp,
-                            speaking=speaking,
-                            syllable_count=syllable_count,
-                            syllable_rate=syllable_count / frame.duration,
+                            speaking=zcr > 0,
+                            speaking_rate=zcr,
                         )
                     )
                 inference_frames = []
@@ -127,7 +101,7 @@ class SyllableStream:
                 _inference_sample_rate = self._opts.sample_rate or self._input_sample_rate
 
                 self._window_size_samples = int(self._opts.window_duration * _inference_sample_rate)
-                self._hop_size_samples = int(self._opts.hop_duration * _inference_sample_rate)
+                self._step_size_samples = int(self._opts.step_size * _inference_sample_rate)
                 inference_f32_data = np.empty(self._window_size_samples, dtype=np.float32)
 
                 if self._input_sample_rate != _inference_sample_rate:
@@ -166,26 +140,19 @@ class SyllableStream:
                 )
 
                 # run the inference
-                speaking = not self._detect_silence(inference_f32_data)
-                if not speaking:
-                    syllable_count = 0
-                else:
-                    syllable_count = self._compute_syllable_count(
-                        inference_f32_data, _inference_sample_rate
-                    )
+                zcr = self._compute_speaking_rate(inference_f32_data, _inference_sample_rate)
                 self._event_ch.send_nowait(
-                    SyllableEvent(
+                    SpeakingRateEvent(
                         timestamp=pub_timestamp,
-                        speaking=speaking,
-                        syllable_count=syllable_count,
-                        syllable_rate=syllable_count / self._opts.window_duration,
+                        speaking=zcr > 0,
+                        speaking_rate=zcr,
                     )
                 )
 
                 # move the window forward by the hop size
-                pub_timestamp += self._opts.hop_duration
-                if len(inference_frame.data) - self._hop_size_samples > 0:
-                    data = inference_frame.data[self._hop_size_samples :]
+                pub_timestamp += self._opts.step_size
+                if len(inference_frame.data) - self._step_size_samples > 0:
+                    data = inference_frame.data[self._step_size_samples :]
                     inference_frames = [
                         rtc.AudioFrame(
                             data=data,
@@ -195,37 +162,49 @@ class SyllableStream:
                         )
                     ]
 
-    def _compute_syllable_count(self, audio: np.ndarray, sample_rate: int) -> int:
-        if not self._opts.enabled:
-            return 1
-
-        # TODO(long): this tooks 200M of memory
-        onset_env = librosa.onset.onset_strength(y=audio, sr=sample_rate)
-        onsets = librosa.onset.onset_detect(
-            onset_envelope=onset_env,
-            sr=sample_rate,
-            hop_length=self._opts._hop_length,
-            delta=self._opts._delta,
-            wait=self._opts._wait,
-        )
-        return len(onsets)
-
-    def _detect_silence(self, audio: np.ndarray) -> bool:
-        overall_rms = np.sqrt(np.mean(audio**2))
+    def _compute_speaking_rate(self, audio: np.ndarray, sample_rate: int) -> float:
+        """
+        Compute the speaking rate of the audio using zero crossing rate, 0 if silent
+        """
         silence_threshold = self._opts._silence_threshold
+        overall_rms = np.sqrt(np.mean(audio**2))
 
         if overall_rms < silence_threshold:
-            return True
+            return 0.0
 
+        # quick check for clearly non-silent audio
         if overall_rms > silence_threshold * 10:
-            return False
+            return self._calculate_zcr([audio])
 
-        # for borderline cases, check if the right half of the window is silent
-        half_window = len(audio) // 2
-        if np.mean(audio[half_window:] ** 2) < silence_threshold**2:
-            return True
+        # for borderline cases, use chunk-based analysis
+        chunk_size = int(sample_rate * 0.02)  # 20ms chunks
+        total_chunks = 0
+        speech_chunks = []
+        for i in range(0, len(audio), chunk_size):
+            chunk = audio[i : min(i + chunk_size, len(audio))]
+            total_chunks += 1
 
-        return False
+            if np.sqrt(np.mean(chunk**2)) >= silence_threshold:
+                speech_chunks.append(chunk)
+
+        # if too few speech chunks, consider it silent
+        if len(speech_chunks) < total_chunks * 0.25:
+            return 0.0
+
+        return self._calculate_zcr(speech_chunks)
+
+    def _calculate_zcr(self, chunks: list[np.ndarray]) -> float:
+        # calculate ZCR for each chunk separately, then average
+        if not chunks:
+            return 0.0
+
+        zcr_values = []
+        for chunk in chunks:
+            sign_changes = np.sum(np.abs(np.diff(np.sign(chunk))))
+            chunk_zcr = sign_changes / (2 * len(chunk))
+            zcr_values.append(chunk_zcr)
+
+        return np.mean(zcr_values)
 
     def push_frame(self, frame: rtc.AudioFrame) -> None:
         """Push audio frame for syllable rate detection"""

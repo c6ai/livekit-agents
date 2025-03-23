@@ -17,7 +17,7 @@ from ...tokenize.tokenizer import PUNCTUATIONS
 from ...types import NOT_GIVEN, NotGivenOr
 from ...voice.io import AudioOutput, PlaybackFinishedEvent, TextOutput
 from . import _utils
-from ._syllable import SyllableDetector, SyllableStream
+from ._speaking_rate import SpeakingRateDetector, SpeakingRateStream
 
 # Standard speech rate in hyphens per second
 STANDARD_SPEECH_RATE = 3.83
@@ -36,19 +36,18 @@ class TextSyncOptions:
     )
     hyphenate_word: Callable[[str], list[str]] = tokenize.basic.hyphenate_word
     split_words: Callable[[str], list[tuple[str, int, int]]] = tokenize.basic.split_words
-    enable_syllable_rate: bool = True  # use only audio energy if disabled
 
 
 @dataclass
-class _SyllableData:
+class _SpeechRateData:
     timestamps: list[float] = field(default_factory=list)
     speaking: list[bool] = field(default_factory=list)
-    syllable_rates: list[float] = field(default_factory=list)
+    speaking_rate: list[float] = field(default_factory=list)
 
     speaking_time_cumsum: list[float] = field(default_factory=list)
     syllable_integrals: list[float] = field(default_factory=list)
 
-    def append(self, timestamp: float, speaking: bool, syllable_rate: float) -> None:
+    def append(self, timestamp: float, speaking: bool, speaking_rate: float) -> None:
         if not self.timestamps:
             speak_duration = 0
             syllable_integral = 0
@@ -59,16 +58,16 @@ class _SyllableData:
         if speaking:
             dt = timestamp - self.pushed_duration
             speak_duration += dt
-            syllable_integral += syllable_rate * dt
+            syllable_integral += speaking_rate * dt
 
         self.timestamps.append(timestamp)
         self.speaking.append(speaking)
         self.speaking_time_cumsum.append(speak_duration)
-        self.syllable_rates.append(syllable_rate)
+        self.speaking_rate.append(speaking_rate)
         self.syllable_integrals.append(syllable_integral)
 
     def get_accumulated_data(self, timestamp: float) -> tuple[float, float]:
-        """Get the accumulated speaking time and syllable integral up to the given timestamp."""
+        """Get accumulated speaking duration and syllables up to the given timestamp."""
         if not self.timestamps:
             return 0, 0
 
@@ -76,16 +75,16 @@ class _SyllableData:
         if idx == 0:
             return 0, 0
 
-        speaking_time = self.speaking_time_cumsum[idx - 1]
-        syllable_integral = self.syllable_integrals[idx - 1]
+        speaking_duration = self.speaking_time_cumsum[idx - 1]
+        syllables = self.syllable_integrals[idx - 1]
 
         if self.speaking[idx - 1]:
             # fill the dt as speaking if the previous timestamp is speaking
             dt = timestamp - self.timestamps[idx - 1]
-            speaking_time += dt
-            syllable_integral += self.syllable_rates[idx - 1] * dt
+            speaking_duration += dt
+            syllables += self.speaking_rate[idx - 1] * dt
 
-        return speaking_time, syllable_integral
+        return speaking_duration, syllables
 
     @property
     def pushed_duration(self) -> float:
@@ -97,8 +96,8 @@ class _AudioData:
     pushed_duration: float = 0.0
     done: bool = False
     id: str = field(default_factory=_utils.speech_uuid)
-    syllable_stream: SyllableStream | None = None
-    syllable_data: _SyllableData = field(default_factory=_SyllableData)
+    sr_stream: SpeakingRateStream | None = None
+    sr_data: _SpeechRateData = field(default_factory=_SpeechRateData)
 
 
 @dataclass
@@ -139,7 +138,7 @@ class _TextAudioSynchronizer:
         self._audio_q_changed = asyncio.Event()
         self._audio_q = list[Optional[_AudioData]]()
 
-        self._syllable_detector = SyllableDetector(enabled=options.enable_syllable_rate)
+        self._speaking_rate_detector = SpeakingRateDetector()
         self._text_data: _TextData | None = None
         self._audio_data: _AudioData | None = None
         self._processing_text_data: _TextData | None = None
@@ -152,9 +151,9 @@ class _TextAudioSynchronizer:
         self._check_not_closed()
 
         if self._audio_data is None:
-            self._audio_data = _AudioData(syllable_stream=self._syllable_detector.stream())
+            self._audio_data = _AudioData(sr_stream=self._speaking_rate_detector.stream())
             task = asyncio.create_task(
-                self._syllable_task(self._audio_data), name="syllable_stream_task"
+                self._speaking_rate_task(self._audio_data), name="syllable_stream_task"
             )
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
@@ -164,8 +163,8 @@ class _TextAudioSynchronizer:
 
         frame_duration = frame.samples_per_channel / frame.sample_rate
         self._audio_data.pushed_duration += frame_duration
-        if self._audio_data.syllable_stream:
-            self._audio_data.syllable_stream.push_frame(frame)
+        if self._audio_data.sr_stream:
+            self._audio_data.sr_stream.push_frame(frame)
 
     def push_text(self, text: str) -> None:
         """Push text for the current segment."""
@@ -191,10 +190,10 @@ class _TextAudioSynchronizer:
         self._audio_data.done = True
 
         # end the syllable stream
-        if self._audio_data.syllable_stream:
-            self._audio_data.syllable_stream.end_input()
+        if self._audio_data.sr_stream:
+            self._audio_data.sr_stream.end_input()
             task = asyncio.create_task(
-                self._audio_data.syllable_stream.aclose(), name="syllable_stream_close"
+                self._audio_data.sr_stream.aclose(), name="syllable_stream_close"
             )
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
@@ -305,19 +304,19 @@ class _TextAudioSynchronizer:
         sentence: str,
     ) -> None:
         """Synchronize a sentence with audio timing."""
-        real_speed: float | None = None
-        syllable_speed: float | None = None
+        hyphens_per_second: float | None = None
+        hyphens_per_syllable: float | None = None
         if audio_data.pushed_duration > 0 and audio_data.done:
             pushed_hyphens = len(self._calc_hyphens(text_data.pushed_text))
-            speaking_duration, syllables = audio_data.syllable_data.get_accumulated_data(
+            speaking_duration, syllables = audio_data.sr_data.get_accumulated_data(
                 audio_data.pushed_duration
             )
             if speaking_duration <= 0:
                 speaking_duration = audio_data.pushed_duration
 
             # estimate the hyphens per speaking seconds and per syllable
-            real_speed = pushed_hyphens / speaking_duration
-            syllable_speed = pushed_hyphens / syllables if syllables > 0 else None
+            hyphens_per_second = pushed_hyphens / speaking_duration
+            hyphens_per_syllable = pushed_hyphens / syllables if syllables > 0 else None
 
         seg_id = _utils.segment_uuid()
         words = self._opts.split_words(sentence)
@@ -338,15 +337,17 @@ class _TextAudioSynchronizer:
             text = sentence[0:end_pos]
             text = text.rstrip("".join(PUNCTUATIONS))
 
-            speed = self._speed
-            if syllable_speed is not None or real_speed is not None:
-                speaking_duration, syllables = audio_data.syllable_data.get_accumulated_data(
+            speed = self._speed  # hyphens per second
+            if hyphens_per_second is not None:
+                speed = hyphens_per_second
+                speaking_duration, syllables = audio_data.sr_data.get_accumulated_data(
                     elapsed_time + 0.5  # make the transcription slightly faster
                 )
+                # use the syllables if available, otherwise use the speaking duration
                 target_hyphens = (
-                    syllable_speed * syllables
-                    if syllable_speed is not None
-                    else real_speed * speaking_duration
+                    hyphens_per_syllable * syllables
+                    if hyphens_per_syllable is not None
+                    else hyphens_per_second * speaking_duration
                 )
                 target_hyphens = round(target_hyphens)
 
@@ -384,12 +385,12 @@ class _TextAudioSynchronizer:
         )
         sent_text = sentence
 
-        if real_speed is not None or audio_data.syllable_data.pushed_duration < elapsed_time:
+        if hyphens_per_second is not None or audio_data.sr_data.pushed_duration < elapsed_time:
             new_sentence_delay = self._opts.new_sentence_delay
         else:
             # estimate the new sentence delay based on the silent duration
             silent_duration = (
-                elapsed_time - audio_data.syllable_data.get_accumulated_data(elapsed_time)[0]
+                elapsed_time - audio_data.sr_data.get_accumulated_data(elapsed_time)[0]
             )
             new_sentence_delay = max(
                 0,
@@ -400,12 +401,12 @@ class _TextAudioSynchronizer:
         await self._sleep_if_not_closed(new_sentence_delay)
         text_data.new_sentence_pauses_s += new_sentence_delay
 
-    async def _syllable_task(self, audio_data: _AudioData) -> None:
-        if audio_data.syllable_stream is None:
+    async def _speaking_rate_task(self, audio_data: _AudioData) -> None:
+        if audio_data.sr_stream is None:
             return
 
-        async for ev in audio_data.syllable_stream:
-            audio_data.syllable_data.append(ev.timestamp, ev.speaking, ev.syllable_rate)
+        async for ev in audio_data.sr_stream:
+            audio_data.sr_data.append(ev.timestamp, ev.speaking, ev.speaking_rate)
 
     async def _sleep_if_not_closed(self, delay: float) -> None:
         with contextlib.suppress(asyncio.TimeoutError):
