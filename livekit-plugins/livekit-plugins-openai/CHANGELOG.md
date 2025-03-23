@@ -1,5 +1,11 @@
 # livekit-plugins-openai
 
+## 0.12.1
+
+### Patch Changes
+
+- feat(OpenAI STT): add support for semantic_vad - [#1707](https://github.com/livekit/agents/pull/1707) ([@chasemcdo](https://github.com/chasemcdo))
+
 ## 0.12.0
 
 ### Minor Changes
