@@ -37,6 +37,7 @@ dependencies = [
     "sounddevice>=0.5",
     "docstring_parser>=0.16",
     "eval-type-backport",
+    "scipy>=1.9.0",
 ]
 
 [project.optional-dependencies]
