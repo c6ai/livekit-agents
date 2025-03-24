@@ -39,7 +39,7 @@ class TextSyncOptions:
 
 
 @dataclass
-class _SpeechRateData:
+class _SpeakingRateData:
     timestamps: list[float] = field(default_factory=list)
     speaking: list[bool] = field(default_factory=list)
     speaking_rate: list[float] = field(default_factory=list)
@@ -66,7 +66,7 @@ class _SpeechRateData:
         self.speaking_rate.append(speaking_rate)
         self.syllable_integrals.append(syllable_integral)
 
-    def get_accumulated_data(self, timestamp: float) -> tuple[float, float]:
+    def accumulate_to(self, timestamp: float) -> tuple[float, float]:
         """Get accumulated speaking duration and syllables up to the given timestamp."""
         if not self.timestamps:
             return 0, 0
@@ -97,7 +97,7 @@ class _AudioData:
     done: bool = False
     id: str = field(default_factory=_utils.speech_uuid)
     sr_stream: SpeakingRateStream | None = None
-    sr_data: _SpeechRateData = field(default_factory=_SpeechRateData)
+    sr_data: _SpeakingRateData = field(default_factory=_SpeakingRateData)
 
 
 @dataclass
@@ -182,7 +182,6 @@ class _TextAudioSynchronizer:
         """Mark the current audio segment as complete."""
         self._check_not_closed()
 
-        logger.debug("mark_audio_segment_end")  # TODO(long): remove it after testing
         if self._audio_data is None:
             return
 
@@ -202,7 +201,6 @@ class _TextAudioSynchronizer:
     def mark_text_segment_end(self) -> None:
         """Mark the current text segment as complete."""
         self._check_not_closed()
-        logger.debug("mark_text_segment_end")
 
         if self._text_data is None:
             return
@@ -308,7 +306,7 @@ class _TextAudioSynchronizer:
         hyphens_per_syllable: float | None = None
         if audio_data.pushed_duration > 0 and audio_data.done:
             pushed_hyphens = len(self._calc_hyphens(text_data.pushed_text))
-            speaking_duration, syllables = audio_data.sr_data.get_accumulated_data(
+            speaking_duration, syllables = audio_data.sr_data.accumulate_to(
                 audio_data.pushed_duration
             )
             if speaking_duration <= 0:
@@ -340,9 +338,7 @@ class _TextAudioSynchronizer:
             speed = self._speed  # hyphens per second
             if hyphens_per_second is not None:
                 speed = hyphens_per_second
-                speaking_duration, syllables = audio_data.sr_data.get_accumulated_data(
-                    elapsed_time + 0.5  # make the transcription slightly faster
-                )
+                speaking_duration, syllables = audio_data.sr_data.accumulate_to(elapsed_time)
                 # use the syllables if available, otherwise use the speaking duration
                 target_hyphens = (
                     hyphens_per_syllable * syllables
@@ -389,9 +385,7 @@ class _TextAudioSynchronizer:
             new_sentence_delay = self._opts.new_sentence_delay
         else:
             # estimate the new sentence delay based on the silent duration
-            silent_duration = (
-                elapsed_time - audio_data.sr_data.get_accumulated_data(elapsed_time)[0]
-            )
+            silent_duration = elapsed_time - audio_data.sr_data.accumulate_to(elapsed_time)[0]
             new_sentence_delay = max(
                 0,
                 silent_duration * self._opts.silence_to_new_sentence_delay_factor
